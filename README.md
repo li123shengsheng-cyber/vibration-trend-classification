@@ -30,12 +30,16 @@ Labels: `sustained_rise`, `step_stable`, `spike_recovery`,
    idle) are detected by a large log gap, by a value far below its
    neighbours, or by a long low run. They are removed from the series,
    but their timestamps still count for the insufficient-data rules.
+   The gap split scans gaps largest-first, so one glitch reading
+   cannot steal the split, and a clean pre-change baseline is never
+   mistaken for floor.
 2. **Isolated glitches** (one reading far from two agreeing neighbours)
    are dropped as values; their timestamps are kept.
 3. **Two recurring operating levels** are aligned with a 2-means split
    on log values, guarded so a genuine trend is never mistaken for a
-   level split (both clusters must recur across the whole span and
-   neither may trend strongly over time).
+   level split (both clusters must recur across the whole span, neither
+   may trend strongly over time, and neither cluster may sit in one
+   long unbroken run — that is a regime, not a recurring level).
 4. A **quantile smoother** (rolling q0.65, window 11, then median
    filter 7) suppresses daily/weekly cycles and heavy-tailed noise
    while keeping steps and spikes of 3+ readings.
@@ -49,12 +53,16 @@ Labels: `sustained_rise`, `step_stable`, `spike_recovery`,
 7. Otherwise a **two-constant least-squares split** finds a step and an
    **anchored linear post-fit** finds a rise; the better fit wins. A
    step whose post segment keeps drifting upward is reclassified as a
-   rise. A step is rejected when the post level was already present
-   earlier (flat, >=10 days, ending >=7 days before onset) with a dip
-   in between — a return to an earlier regime, not a new step.
+   rise only when the rise fit is competitive with the step fit, so a
+   step that merely wobbles does not switch. A step is rejected when
+   the post level was already present earlier (flat, >=10 days, ending
+   >=7 days before onset) with a dip in between — a return to an
+   earlier regime, not a new step.
 8. **Onset**: for a step, the first index near the split where the raw
-   values cross the midpoint of the two levels; for a rise, the average
-   of a two-line break time and a quadratic-anchored break time.
+   values cross the midpoint of the two levels, walked back to 20% of
+   the step height (the start of a finite ramp); for a rise, a
+   two-line break time combined with a quadratic-anchored break time,
+   weighted by how accelerating the post fit is.
 
 Deterministic: no randomness, no wall-clock, no environment-dependent
 ordering. Two runs on the same input produce byte-identical output.
@@ -63,15 +71,19 @@ ordering. Two runs on the same input produce byte-identical output.
 
 Local dev run with the kit's scorer (`program/scorer/main.ts`):
 **8/8 dev cases pass (100/100 dev points)** — dev-1
-`sustained_rise` @ 41.27 (ref 42.09), dev-2 `no_change`, dev-3
+`sustained_rise` @ 43.15 (ref 42.09), dev-2 `no_change`, dev-3
 `insufficient_data`, dev-4 `step_stable` @ 74.09 (ref 74.09), dev-5
-`no_change`, dev-6 `step_stable` @ 50.99 (ref 50.99), dev-7
+`no_change`, dev-6 `step_stable` @ 50.39 (ref 50.99), dev-7
 `spike_recovery` @ 38.71 (ref 38.99), dev-8 `no_change`.
 
 Also stress-tested on 240 synthetic cases (all five labels, with floor
 blocks, glitches, restart transients, bimodal operating levels, cycles,
-AR noise and irregular sampling): 180/240, with strong scores on
-`no_change` (55/60) and `insufficient_data` (73/90).
+AR noise and irregular sampling): 198/240 — `no_change` 54/60,
+`insufficient_data` 85/90, `step_stable` 22/30, `spike_recovery`
+26/30, `sustained_rise` 11/30 (up from 180/240 before this polish
+round; the remaining rise misses are mostly accelerating rises whose
+early phase sits below the noise, so the onset is not identifiable
+within the 4-day tolerance).
 
 ## License
 

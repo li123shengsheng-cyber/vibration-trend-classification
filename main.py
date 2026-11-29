@@ -15,11 +15,14 @@ Method (all work in log space, amplitudes are positive):
   * inactive ("floor") readings are recognised by a large log gap, by a
     value far below its neighbours, or by a long low run; they are
     removed before analysis but their timestamps still count for the
-    insufficient-data rules;
+    insufficient-data rules. The gap split scans gaps largest-first
+    (one glitch reading must not steal the split) and never mistakes
+    a clean pre-change baseline for floor;
   * isolated sensor glitches (one reading far from agreeing neighbours)
     are removed as values but keep their timestamps;
   * two recurring operating levels are aligned by a 2-means split on the
-    log values, guarded so a genuine trend is never mistaken for levels;
+    log values, guarded so a genuine trend is never mistaken for levels
+    (a cluster sitting in one long run is a regime, not a level);
   * a quantile smoother (rolling q0.65, window 11, then median filter 7)
     suppresses daily/weekly cycles and heavy-tailed noise while keeping
     steps and spikes of >=3 readings;
@@ -27,8 +30,12 @@ Method (all work in log space, amplitudes are positive):
     departure only in the last few readings) return insufficient_data;
   * a genuine multi-reading elevation that recovers is a spike;
   * otherwise a two-constant least-squares split finds a step, and an
-    anchored linear post-fit finds a rise; the better fit wins, with an
-    onset averaged from a two-line break and a quadratic-anchored break.
+    anchored linear post-fit finds a rise; the better fit wins, with a
+    step-to-rise switch only when the rise fit is competitive and the
+    post segment keeps climbing. Rise onsets weight the
+    quadratic-anchored break by how accelerating the post fit is;
+    step onsets walk back from the midpoint crossing to 20% of the
+    step height, the start of a finite ramp.
 
 Standard library only. Fully deterministic: no randomness, no time,
 no environment-dependent ordering.
@@ -82,20 +89,37 @@ def detect_floor(ts, vs):
     if n < 4:
         return floor
     logs = [math.log(v) for v in vs]
-    # 1. global gap split
+    # 1. global gap split: scan the gaps largest-first and take the
+    # first that separates a low group from a much larger high group.
+    # (The single largest gap can isolate one glitch reading, or the
+    # top of a spike, and so split nothing useful; the floor split
+    # is then the next gap down.) A low group that is a clean
+    # pre-change baseline -- a strict time prefix with >=6 readings
+    # spanning >=10 days -- is not floor, it is the baseline a step
+    # rises from, so such a gap is skipped, not accepted.
     order = sorted(range(n), key=lambda i: logs[i])
-    best_gap, best_i = 0.0, -1
-    for k in range(n - 1):
+    cand = sorted(range(n - 1),
+                  key=lambda k: logs[order[k + 1]] - logs[order[k]],
+                  reverse=True)
+    for k in cand:
         gap = logs[order[k + 1]] - logs[order[k]]
-        if gap > best_gap:
-            best_gap, best_i = gap, k
-    if best_i >= 1 and best_gap >= 0.85:
-        low_set = set(order[:best_i + 1])
+        if gap < 0.85:
+            break
+        low_set = set(order[:k + 1])
         low_vals = [vs[i] for i in low_set]
         high_vals = [vs[i] for i in range(n) if i not in low_set]
-        if len(high_vals) >= 5 and median(high_vals) >= 6.0 * median(low_vals):
-            for i in low_set:
-                floor[i] = True
+        if len(low_set) < 2 or len(high_vals) < 5:
+            continue
+        if median(high_vals) < 6.0 * median(low_vals):
+            continue
+        low_ts = [ts[i] for i in low_set]
+        high_ts = [ts[i] for i in range(n) if i not in low_set]
+        if (len(low_set) >= 6 and max(low_ts) - min(low_ts) >= 10.0
+                and max(low_ts) < min(high_ts)):
+            continue
+        for i in low_set:
+            floor[i] = True
+        break
     # 2. local rule: far below the neighbourhood median
     for i in range(n):
         lo = max(0, i - 4)
@@ -159,7 +183,10 @@ def align_levels(ct, rawz):
     c0, c1 = quantile(s, 0.25), quantile(s, 0.75)
     if c1 - c0 < 0.28:
         return rawz
-    assign = [0] * m
+    # initialise by nearest centre: starting every reading in one
+    # cluster would leave the other empty and the loop below would
+    # return at once, so alignment would never happen.
+    assign = [0 if abs(x - c0) <= abs(x - c1) else 1 for x in rawz]
     for _ in range(20):
         a0 = [rawz[i] for i in range(m) if assign[i] == 0]
         a1 = [rawz[i] for i in range(m) if assign[i] == 1]
@@ -180,6 +207,21 @@ def align_levels(ct, rawz):
     hi = [i for i in range(m) if assign[i] == 1]
     if len(lo) < 10 or len(hi) < 10:
         return rawz
+    # recurrence guard: a recurring level alternates with the other
+    # one, so neither cluster sits in one long unbroken run. A
+    # cluster whose longest run holds more than ~35% of its readings
+    # is a regime (one side of a step or a rise), not a recurring
+    # level; aligning it would flatten the real change away.
+    for grp in (lo, hi):
+        longest = run = 0
+        prev = -2
+        for i in grp:
+            run = run + 1 if i == prev + 1 else 1
+            prev = i
+            if run > longest:
+                longest = run
+        if longest > 0.35 * len(grp):
+            return rawz
     span = ct[-1] - ct[0]
     if span <= 0:
         return rawz
@@ -395,6 +437,60 @@ def quad_break(ct, cz, ps, ps2, pt, pt2, ptz, pt3, pt4, pt2z, thr):
     return None if best is None else best[1]
 
 
+def quad_coefs(ct, ps, ps2, pt, pt2, ptz, pt3, pt4, pt2z, k):
+    """Quadratic-anchored post coefficients at break k: post =
+    l0 + qa*u + qb*u^2, u = t - ct[k]. Returns (qa, qb, endv) or None.
+    Same moment algebra as quad_break."""
+    m = len(ct)
+    cnt = m - k
+    tk = ct[k]
+    l0 = (ps[k] - ps[0]) / k
+    st = pt[m] - pt[k]
+    st2 = pt2[m] - pt2[k]
+    st3 = pt3[m] - pt3[k]
+    st4 = pt4[m] - pt4[k]
+    sz = ps[m] - ps[k]
+    stz = ptz[m] - ptz[k]
+    st2z = pt2z[m] - pt2z[k]
+    suu = st2 - 2.0 * tk * st + cnt * tk * tk
+    suuu = st3 - 3.0 * tk * st2 + 3.0 * tk * tk * st - cnt * tk ** 3
+    suuuu = st4 - 4.0 * tk * st3 + 6.0 * tk * tk * st2 - 4.0 * tk ** 3 * st + cnt * tk ** 4
+    suw = stz - tk * sz - l0 * st + cnt * l0 * tk
+    suuw = st2z - 2.0 * tk * stz + tk * tk * sz - l0 * (st2 - 2.0 * tk * st + cnt * tk * tk)
+    det = suu * suuuu - suuu * suuu
+    if abs(det) <= 1e-9:
+        return None
+    qa = (suw * suuuu - suuw * suuu) / det
+    qb = (suu * suuw - suuu * suw) / det
+    spanq = ct[-1] - tk
+    return qa, qb, qa * spanq + qb * spanq * spanq
+
+
+def rise_onset_index(ct, cz, ps, ps2, pt, pt2, ptz, pt3, pt4, pt2z, thr, k2):
+    """Combine the two-line break k2 with the quadratic-anchored
+    break into one onset index.
+
+    The two-line break lands late on accelerating rises (the early
+    slope is near zero) while the quadratic break lands early on
+    near-linear rises (its curvature extrapolates noise). Weight the
+    quadratic break by the share of its fitted end rise that the
+    quadratic term explains: near-linear -> trust the two-line
+    break; strongly accelerating -> trust the quadratic break.
+    """
+    qk = quad_break(ct, cz, ps, ps2, pt, pt2, ptz, pt3, pt4, pt2z, thr)
+    if qk is None:
+        return k2
+    wq = 0.5
+    co = quad_coefs(ct, ps, ps2, pt, pt2, ptz, pt3, pt4, pt2z, qk)
+    if co is not None:
+        _, qb, endv = co
+        spanq = ct[-1] - ct[qk]
+        if endv > 0 and spanq > 0:
+            wq = clamp(qb * spanq * spanq / endv, 0.25, 0.75)
+    target = (1.0 - wq) * ct[k2] + wq * ct[qk]
+    return min(range(len(ct)), key=lambda i: abs(ct[i] - target))
+
+
 # ------------------------------------------------------------- classifier
 
 def classify(ts, vs):
@@ -521,19 +617,21 @@ def classify(ts, vs):
         # break times and take the nearest reading.
         k2 = two_line_break(ct, cz, pt, pt2, ps, ptz, ps2)
         if k2 is not None:
-            k = k2
-            qk = quad_break(ct, cz, ps, ps2, pt, pt2, ptz, pt3, pt4, pt2z, thr)
-            if qk is not None:
-                target = 0.5 * (ct[k2] + ct[qk])
-                k = min(range(m), key=lambda i: abs(ct[i] - target))
+            k = rise_onset_index(ct, cz, ps, ps2, pt, pt2, ptz,
+                                 pt3, pt4, pt2z, thr, k2)
     elif step_ok:
         kind = "step"
         k = best_step[1]
 
     if kind == "step" and best_rise is not None \
-            and best_rise[4] - best_rise[2] > max(0.25, thr):
+            and best_rise[4] - best_rise[2] > max(0.25, thr) \
+            and best_rise[0] < 1.10 * best_step[0]:
         # a slowing/linear rise can look like a step; if the post
-        # segment keeps climbing, it is a rise, not a plateau
+        # segment keeps climbing, it is a rise, not a plateau. The
+        # rise fit must also be competitive with the step fit: a
+        # step whose post segment merely wobbles (drift from noise
+        # or a ramp tail) must not switch, however large its late
+        # drift looks in isolation.
         _, pslope, _ = line_rss(pt, pt2, ps, ptz, ps2, k, m)
         drift = pslope * (ct[-1] - ct[k])
         mid_post = k + (m - k) // 2
@@ -543,7 +641,8 @@ def classify(ts, vs):
             kind = "rise"
             k2 = two_line_break(ct, cz, pt, pt2, ps, ptz, ps2)
             if k2 is not None:
-                k = k2
+                k = rise_onset_index(ct, cz, ps, ps2, pt, pt2, ptz,
+                                     pt3, pt4, pt2z, thr, k2)
 
     if kind is None:
         return "no_change", None
@@ -586,6 +685,19 @@ def classify(ts, vs):
             if rawz[kk] > mid and rawz[kk + 1] > mid:
                 k = kk
                 break
+        # a finite ramp crosses its midpoint halfway through the
+        # transition, so the midpoint crossing lands late; walk back
+        # along the median-3 raw series to where it first rises above
+        # 20% of the step height -- the start of the transition.
+        # (For an abrupt step the pre-side median-3 sits at the low
+        # level, so the walk stops at once.)
+        z3s = [median(rawz[max(0, i - 1):min(m, i + 2)])
+               for i in range(m)]
+        th20 = l0s + 0.20 * (l1s - l0s)
+        j = k
+        while j > 0 and z3s[j - 1] > th20:
+            j -= 1
+        k = j
 
     onset = (ct[k - 1] + ct[k]) / 2.0 if 0 < k < m else ct[0]
     onset = clamp(onset, ct[0], ct[-1])
